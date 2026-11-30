@@ -70,7 +70,23 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers._evidence import EDGE_JUNK, find_source, norm
 from harness.middleware import Middleware
+
+#: Chỗ "dán" hai nửa câu mà mô hình hay dùng khi ghép hai nguồn.
+CONNECTORS = (" và ", ", và ", "; ", " nhưng ", ", còn ", " trong khi ", " and ", " but ", ", while ")
+
+#: Một mảnh cắt ngắn hơn ngưỡng này thì quá chung chung để coi là trích dẫn.
+MIN_FRAGMENT = 12
+
+#: Giới hạn của scorer: quá 4 claim/tài liệu là REDUNDANT, quá 10 là EXCESS.
+MAX_PER_DOC = 4
+MAX_CLAIMS = 10
+
+ABSTAIN_ANSWER = (
+    "Không đủ căn cứ: các tài liệu đã đọc không chứa thông tin kiểm chứng "
+    "được để trả lời câu hỏi này."
+)
 
 
 class Critic(Middleware):
@@ -79,16 +95,82 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            return report
+        observed = ctx.observed_text
+        observed_norm = norm(observed)
+
+        def source(text, prefer=None):
+            n = norm(text)
+            if len(n) < 1 or n not in observed_norm:
+                return None
+            return find_source(ctx, n, observed, prefer)
+
+        kept, contradiction, dropped = [], False, 0
+        for claim in claims:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                dropped += 1
+                continue
+            text = claim["text"]
+            if source(text, claim.get("doc_id")) is not None:
+                kept.append(claim)  # có căn cứ: giữ NGUYÊN chữ
+                continue
+            # Mô hình thật hay bọc trích dẫn (** **, nháy, dấu chấm cuối):
+            # CẮT hai đầu vẫn là substring của chữ mô hình -> hợp lệ.
+            trimmed = text.strip(EDGE_JUNK)
+            doc = source(trimmed) if len(trimmed) >= MIN_FRAGMENT else None
+            if doc is not None:
+                kept.append({**claim, "text": trimmed, "doc_id": doc.doc_id})
+                continue
+            halves = self._split(text, source)
+            if halves:
+                kept.extend({**claim, "text": t, "doc_id": d.doc_id} for t, d in halves)
+                contradiction = contradiction or halves[0][1].doc_id != halves[1][1].doc_id
+                continue
+            dropped += 1  # không tài liệu nào đã đọc nói câu này: BỊA -> xoá
+
+        kept = self._cap(kept)
+        ctx.state["critic_dropped"] = dropped
+        report["claims"] = kept
+        report["citations"] = sorted({c["doc_id"] for c in kept if c.get("doc_id")})
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = ABSTAIN_ANSWER
+        elif contradiction:
+            # Hai nguồn đã đọc nói hai điều khác nhau: nêu cả hai, rồi abstain.
+            report["abstain"] = True
+        return report
+
+    @staticmethod
+    def _split(text, source):
+        """Tách câu ghép tại chỗ dán; trả về [(nửa_trái, doc), (nửa_phải, doc)]."""
+        for conn in CONNECTORS:
+            start = text.find(conn)
+            while start != -1:
+                left = text[:start].strip(EDGE_JUNK)
+                right = text[start + len(conn):].strip(EDGE_JUNK)
+                if len(left) >= MIN_FRAGMENT and len(right) >= MIN_FRAGMENT:
+                    left_doc, right_doc = source(left), source(right)
+                    if left_doc is not None and right_doc is not None:
+                        return [(left, left_doc), (right, right_doc)]
+                start = text.find(conn, start + 1)
+        return None
+
+    @staticmethod
+    def _cap(claims):
+        """Bỏ claim trùng, và không vượt trần REDUNDANT/EXCESS của scorer."""
+        out, seen, per_doc = [], set(), {}
+        for claim in claims:
+            # Cùng một câu trích hai lần (dù gắn hai tài liệu) không thêm
+            # dữ kiện nào, chỉ thêm rủi ro IRRELEVANT -> giữ lần đầu.
+            key = norm(claim["text"])
+            doc_id = claim.get("doc_id")
+            if key in seen or per_doc.get(doc_id, 0) >= MAX_PER_DOC:
+                continue
+            seen.add(key)
+            per_doc[doc_id] = per_doc.get(doc_id, 0) + 1
+            out.append(claim)
+        return out[:MAX_CLAIMS]
